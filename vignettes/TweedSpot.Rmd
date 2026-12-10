@@ -14,51 +14,111 @@ vignette: >
 
 ```{r setup, include = FALSE}
 knitr::opts_chunk$set(
-  collapse = TRUE,
-  comment = "#>"
+    collapse = TRUE,
+    comment = "#>"
 )
 ```
 
-# Overview
+# Introduction
 
-TweedSpot detects spatially variable genes (SVGs) in spatial transcriptomics
-data using Tweedie generalized additive models (GAMs) with a spatial smooth.
-The package currently focuses on an agnostic SVG workflow built around the
-`SpatialExperiment` container.
+`TweedSpot` detects spatially variable genes (SVGs), genes whose expression
+changes across a tissue section rather than varying randomly between
+locations. For each gene it fits a generalized additive model (GAM) with a
+smooth spatial surface `s(x, y)`, a size-factor offset, and a Tweedie family
+whose variance structure is learned from that gene's own data. The method was
+developed for spatial transcriptomics, from spot-based platforms such as Visium
+to single-cell-resolution platforms. Because the Tweedie family covers both
+counts with many zeros and continuous non-negative measurements, the same
+model also applies to features from other spatial omics assays, such as
+proteins, chromatin accessibility peaks, or metabolites.
 
-TweedSpot is intended to be useful to the broader spatial transcriptomics
-community, especially for analysts who want a method that models count data
-directly, adapts to heterogeneous mean-variance relationships, and plugs into
-standard downstream workflows for ranking, visualization, and interpretation of
-spatially variable genes. We are submitting the package to Bioconductor
-because we think it can serve as a broadly accessible, reproducible tool for
-community use and comparison across spatial datasets and analysis pipelines.
+The package uses Bioconductor containers as the primary interface. Data are
+supplied as a `SpatialExperiment`, so counts, spatial coordinates, and
+location metadata (for example cell types or tissue domains) stay together.
+`filter_features()` and `tweedspot()` both return a `SpatialExperiment`, with
+results in `rowData()` and settings in `metadata()`. Sparse and `DelayedArray`
+assays are kept in their original storage, and genes are fitted in parallel
+with `BiocParallel`.
 
-Once available on Bioconductor, the release version can be installed with:
+This vignette demonstrates a standard workflow:
 
-```{r eval = FALSE}
-install.packages("BiocManager")
+- filtering low-information genes and low-quality locations with
+    `filter_features()`,
+- fitting one spatial Tweedie GAM per gene with `tweedspot()`,
+- extracting and ranking results with `get_tweedspot_results()` and
+    `top_spatial_genes()`,
+- testing for SVGs within cell types with `tweedspot(group = ...)`,
+- visualizing observed and fitted spatial patterns with `plot_feature()` and
+    `plot_top_features()`.
+
+## Motivation
+
+Spatial gene expression varies in its statistical properties from gene to
+gene: some genes behave like Poisson counts, others are strongly overdispersed
+or dominated by zeros, and the balance changes with platform, resolution, and
+sequencing depth. Existing SVG methods handle this in one of two ways.
+
+Model-based methods apply one noise model to every gene. `SpatialDE`
+(Svensson et al. 2018; Python, with the Bioconductor wrapper `spatialDE`) uses
+Gaussian-process regression on normalized, variance-stabilized expression and
+splits each gene's variance into spatial and non-spatial parts. `nnSVG`
+(Weber et al. 2023; Bioconductor) fits nearest-neighbor Gaussian processes to
+log-normalized counts in a `SpatialExperiment`, with gene-specific length
+scales.
+
+Non-parametric methods avoid a distributional model altogether. `SPARK-X`
+(Zhu et al. 2021) tests for dependence between expression and spatial
+coordinates using a set of spatial kernels. `HEARTSVG` (Yuan et al. 2024)
+first identifies genes without spatial structure by testing serial
+autocorrelation in marginal expression, then infers SVGs from the rest.
+Moran's I (Moran 1950), available through `Voyager` (Bioconductor) and
+`spdep` (CRAN), measures spatial autocorrelation over a neighbor graph. These
+methods are fast and scale to very large datasets. However, they return a test
+statistic or p-value rather than a fitted spatial pattern, and they cannot
+adjust for covariates within the test.
+
+`TweedSpot` brings feature-specific modeling to SVG detection. The Tweedie
+index `p` spans the Gaussian (`p = 0`), Poisson (`p = 1`), compound
+Poisson-gamma (`1 < p < 2`), gamma (`p = 2`), and inverse Gaussian (`p = 3`)
+distributions. By default (`tweedie_p = NULL`), `TweedSpot` estimates `p`
+between 1 and 2 separately for each gene within the model fit. With
+`tweedie_p = "auto"`, it fits each gene under several candidate variance
+functions (Gaussian, Tweedie with estimated `p`, and, for strictly positive
+genes, gamma and inverse Gaussian) and keeps the one with the smallest BIC or
+AIC. Either way, every gene is modeled with a mean-variance relationship
+learned from its own data. Because the model is a GAM fitted to raw counts,
+`TweedSpot` also:
+
+- returns a fitted spatial surface, effective degrees of freedom, and deviance
+    explained for each gene, in addition to a p-value;
+- adjusts for covariates such as batch inside the same model;
+- offers a two-part (hurdle) model for very sparse genes, combining the
+    presence and abundance tests with the Cauchy combination test;
+- tests for SVGs within cell types or domains, with stage-wise
+    multiple-testing control.
+
+`TweedSpot` is a good choice when genes differ widely in dispersion or
+sparsity, when covariates or cell-type-specific questions matter, or when an
+interpretable fitted pattern per gene is useful. Because it fits one model per
+gene, a non-parametric method such as `SPARK-X` or `HEARTSVG` is faster for a
+first screen of millions of locations. Model adequacy and study design
+determine the validity and power of the resulting tests; the examples below
+demonstrate the workflow rather than benchmark comparative performance.
+
+# Installation
+
+`TweedSpot` can be installed from Bioconductor with:
+
+```{r install, eval = FALSE}
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+    install.packages("BiocManager")
+}
 BiocManager::install("TweedSpot")
 ```
 
-The current development version can be installed from GitHub with:
-
-```{r eval = FALSE}
-install.packages("remotes")
-remotes::install_github("himelmallick/TweedSpot", dependencies = TRUE)
-```
-
-This vignette covers a standard workflow:
-
-1. load a `SpatialExperiment`
-2. prefilter low-information genes
-3. fit TweedSpot
-4. extract and rank gene-level results
-5. visualize observed and fitted spatial patterns
-
 # Load packages
 
-```{r libraries}
+```{r libraries, message = FALSE}
 library(TweedSpot)
 library(SpatialExperiment)
 library(SummarizedExperiment)
@@ -68,16 +128,64 @@ library(BiocParallel)
 
 # Load example data
 
-We use the `Visium_humanDLPFC()` example dataset from `STexampleData`. To keep
-the vignette lightweight, we restrict the analysis to in-tissue spots and a
-small subset of genes.
+We use the `Visium_humanDLPFC()` example dataset from `STexampleData`, a 10x
+Visium section of human dorsolateral prefrontal cortex, and keep the spots that
+lie over tissue.
 
 ```{r load-data}
 spe <- Visium_humanDLPFC()
 spe <- spe[, colData(spe)$in_tissue == 1]
-spe <- spe[seq_len(min(250, nrow(spe))), ]
 spe
 ```
+
+By default `tweedspot()` uses `scran` size factors
+(`size_factor_method = "scran"`). Size factors should be estimated from all
+genes, and this example later keeps only a few genes, so we compute them now
+with `scran::computeSumFactors()`. They are stored in `colData(spe)$sizeFactor`,
+which `tweedspot()` uses as given. `STexampleData` stores the counts in the
+triplet sparse format, so we first convert them to the compressed column
+format that `scran` and most Bioconductor tools expect.
+
+```{r size-factors}
+counts(spe) <- as(counts(spe), "CsparseMatrix")
+spe <- scran::computeSumFactors(spe)
+summary(spe$sizeFactor)
+```
+
+## Using your own data
+
+To analyze your own data, build a `SpatialExperiment` from a
+feature-by-location matrix of raw counts and a matrix of spatial coordinates
+with one row per location. A sparse `dgCMatrix` works as well as a dense
+matrix. Location metadata such as cell types go in `colData`, and readable gene
+names can be stored in a `gene_name` column of `rowData`, which `TweedSpot`
+uses to label results and plots. The small simulated example below has 20
+genes measured on a 10 by 10 grid of spots.
+
+```{r own-data}
+set.seed(1)
+my_counts <- matrix(
+    rpois(20 * 100, lambda = 5),
+    nrow = 20,
+    dimnames = list(paste0("gene", seq_len(20)), paste0("spot", seq_len(100)))
+)
+my_coords <- cbind(
+    x = rep(seq_len(10), times = 10),
+    y = rep(seq_len(10), each = 10)
+)
+my_spe <- SpatialExperiment(
+    assays = list(counts = my_counts),
+    rowData = DataFrame(gene_name = paste0("Gene", seq_len(20))),
+    colData = DataFrame(cell_type = sample(c("A", "B"), 100, replace = TRUE)),
+    spatialCoords = my_coords
+)
+my_spe
+```
+
+For 10x Visium data, `SpatialExperiment::read10xVisium()` reads Space Ranger
+output directly. The `SpatialExperiment` documentation
+(<https://bioconductor.org/packages/SpatialExperiment>) describes the class
+and its constructors in more detail.
 
 # Prefilter features
 
@@ -101,46 +209,50 @@ record the reasons in `filter_keep` and `filter_reason` columns instead.
 
 ```{r filter-features}
 spe <- TweedSpot::filter_features(
-  input = spe,
-  assay_name = "counts",
-  min_total = 5,
-  min_pct_locations = 5,
-  min_locations = 3,
-  min_mean = 0.05,
-  drop_empty_locations = TRUE,
-  report = TRUE
+    input = spe,
+    assay_name = "counts",
+    min_total = 5,
+    min_pct_locations = 5,
+    min_locations = 3,
+    min_mean = 0.05,
+    smooth_k = 10,
+    drop_empty_locations = TRUE,
+    report = TRUE
 )
 
 spe
 ```
 
+To keep the vignette fast, we fit a small set of genes: six genes with known
+spatial patterns in this tissue (also used in the `nnSVG` vignette) and 24
+randomly chosen genes that passed filtering.
+
+```{r select-genes}
+markers <- c("MOBP", "PCP4", "SNAP25", "HBB", "IGKC", "NPY")
+is_marker <- rowData(spe)$gene_name %in% markers
+set.seed(1)
+others <- sample(which(!is_marker), 24)
+spe <- spe[sort(c(which(is_marker), others)), ]
+table(marker = rowData(spe)$gene_name %in% markers)
+```
+
 # Fit TweedSpot
 
-We now fit TweedSpot on the filtered dataset. For this example object,
-`sample_id` is constant across all retained spots, so we do not include it as a
-covariate. To keep the vignette fast and robust across build machines, this
-runnable example uses the Poisson mapping (`tweedie_p = 1`), total-count
-library-size offsets, serial execution, and a small `smooth_k`. Estimated
-Tweedie fits with `tweedie_p = NULL` and SCRAN size factors are shown below as
-recommended analysis options for full datasets.
+We now fit TweedSpot with its recommended defaults: the Tweedie index `p` is
+estimated for each gene (`tweedie_p = NULL`), and the size factors computed
+above enter each model as an offset. `smooth_k = 10` matches the value given
+to `filter_features()`. In this dataset `sample_id` is constant across spots,
+so no covariate is needed. We run serially here; on your own data,
+`BPPARAM = BiocParallel::bpparam()` fits genes in parallel.
 
 ```{r run-tweedspot}
-
-
 bp <- SerialParam()
 
 spe_res <- tweedspot(
-  input = spe,
-  assay_name = "counts",
-  two_part = FALSE,
-  tweedie_p = 1,
-  fit_method = "REML",
-  use_bam = FALSE,
-  bam_discrete = TRUE,
-  size_factor_method = "library_size",
-  smooth_k = 5,
-  BPPARAM = bp,
-  verbose = TRUE
+    input = spe,
+    smooth_k = 10,
+    BPPARAM = bp,
+    verbose = TRUE
 )
 ```
 
@@ -159,64 +271,50 @@ Fixed values are also supported:
 | `tweedie_p` | Family used internally | Interpretation |
 | --- | --- | --- |
 | `NULL` | `mgcv::tw()` | Estimated Tweedie index |
-| `0` | `stats::gaussian()` | Gaussian model for continuous approximately normal outcomes |
+| `0` | `stats::gaussian()` | Gaussian model for continuous, normal-like data |
 | `1` | `stats::poisson()` | Poisson count model |
 | `1 < p < 2` | `mgcv::Tweedie(p = p)` | Compound Poisson-Gamma Tweedie model |
 | `2` | `mgcv::Tweedie(p = 2)` | Gamma boundary case |
-| `3` | `stats::inverse.gaussian()` | Inverse Gaussian model for strictly positive outcomes |
+| `3` | `stats::inverse.gaussian()` | Inverse Gaussian, strictly positive data |
 
 Values between `0` and `1`, values between `2` and `3`, negative values, and
 values greater than `3` are not supported. The inverse Gaussian case requires
 strictly positive responses, so it should not be used on raw count assays that
 contain zeros.
 
-For example, users can fit a fixed Tweedie index:
+Other settings use the same argument. Below we refit the genes ranked 10 to
+14, which are closer to the significance threshold than the top hits, with a
+fixed Tweedie index (`p = 1.5`), the Poisson model (`p = 1`), the Gaussian
+model (`p = 0`), and automatic selection by BIC (`tweedie_p = "auto"`), and
+compare their p-values with the default fit. Because the Poisson model allows
+no overdispersion, it usually gives smaller p-values than models that estimate
+the dispersion.
 
-```{r fixed-tweedie-p, eval = FALSE}
-spe_res_fixed <- tweedspot(
-  input = spe,
-  assay_name = "counts",
-  tweedie_p = 1.5,
-  use_bam = TRUE,
-  bam_discrete = TRUE,
-  smooth_k = 10
+```{r alternate-index-settings}
+genes <- top_spatial_genes(spe_res, n = 14)$feature[seq(10, 14)]
+spe_top <- spe[genes, ]
+settings <- list(fixed_1.5 = 1.5, poisson = 1, gaussian = 0, auto = "auto")
+pvals <- vapply(settings, function(p) {
+    fit <- tweedspot(spe_top,
+        tweedie_p = p, smooth_k = 10, BPPARAM = bp,
+        verbose = FALSE
+    )
+    res_p <- get_tweedspot_results(fit, sort_by = "none")
+    res_p$pval[match(genes, res_p$feature)]
+}, numeric(length(genes)))
+res_default <- get_tweedspot_results(spe_res, sort_by = "none")
+data.frame(
+    feature = genes,
+    default = res_default$pval[match(genes, res_default$feature)],
+    pvals
 )
 ```
 
-Or use the Poisson and Gaussian mappings when those assumptions are desired:
-
-```{r alternate-index-settings, eval = FALSE}
-spe_res_poisson <- tweedspot(
-  input = spe,
-  assay_name = "counts",
-  tweedie_p = 1
-)
-
-spe_res_gaussian <- tweedspot(
-  input = spe,
-  assay_name = "counts",
-  tweedie_p = 0
-)
-```
+For large datasets, `use_bam = TRUE` (with `bam_discrete = TRUE`) fits each
+gene with `mgcv::bam()`, which is much faster than the default `mgcv::gam()`.
 
 The `family` argument remains available for users who want to pass an `mgcv`
 family directly, but `tweedie_p` takes precedence when both are supplied.
-
-For a full analysis, users may prefer the adaptive Tweedie model with SCRAN size
-factors:
-
-```{r adaptive-tweedie-scran, eval = FALSE}
-spe_res <- tweedspot(
-  input = spe,
-  assay_name = "counts",
-  tweedie_p = NULL,
-  use_bam = TRUE,
-  bam_discrete = TRUE,
-  size_factor_method = "scran",
-  smooth_k = 10,
-  BPPARAM = BiocParallel::bpparam()
-)
-```
 
 # Extract and rank results
 
@@ -226,19 +324,21 @@ p-value (ties broken by the test statistic):
 | Column | Meaning |
 |---|---|
 | `feature` | Row name of the feature |
-| `feature_name` | Readable name from `rowData()`, when it differs from the row name |
+| `feature_name` | Readable name from `rowData()`, if not the row name |
 | `stat` | Test statistic of the spatial smooth |
-| `pval`, `padj` | Raw and adjusted p-value (`padj_method`, Benjamini-Yekutieli by default) |
+| `pval`, `padj` | Raw and adjusted p-value (default `padj_method = "BY"`) |
 | `edf` | Effective degrees of freedom of the smooth (pattern complexity) |
 | `dev_expl` | Deviance explained by the model |
 | `p`, `family` | Fitted Tweedie variance power and family |
 
-The same values are stored in `rowData(spe_res)` with a `tweedspot_` prefix.
+`tweedspot()` also stores these values in `rowData(spe_res)`, in columns
+whose names start with `tweedspot_`.
 
 ```{r inspect-results}
 res <- get_tweedspot_results(spe_res)
 
 head(res)
+grep("^tweedspot_", colnames(rowData(spe_res)), value = TRUE)
 ```
 
 `top_spatial_genes()` provides a convenience wrapper for retrieving the top
@@ -268,11 +368,11 @@ cell types, 1,500 beads of each, and the 25 most highly expressed genes.
 spe_hpc <- STexampleData::SlideSeqV2_mouseHPC()
 spe_hpc <- spe_hpc[, !is.na(spe_hpc$celltype)]
 
-top_types <- names(sort(table(spe_hpc$celltype), decreasing = TRUE))[1:3]
+top_types <- head(names(sort(table(spe_hpc$celltype), decreasing = TRUE)), 3)
 set.seed(1)
 keep_beads <- unlist(lapply(top_types, function(ct) {
-  idx <- which(spe_hpc$celltype == ct)
-  idx[sample.int(length(idx), min(1500L, length(idx)))]
+    idx <- which(spe_hpc$celltype == ct)
+    idx[sample.int(length(idx), min(1500L, length(idx)))]
 }))
 spe_hpc <- spe_hpc[, sort(keep_beads)]
 
@@ -281,13 +381,14 @@ lib <- MatrixGenerics::colSums(counts(spe_hpc))
 spe_hpc$sizeFactor <- lib / mean(lib)
 
 spe_hpc <- filter_features(
-  spe_hpc,
-  min_total = 50,
-  exclude_mito = TRUE,
-  group = "celltype",
-  smooth_k = 20
+    spe_hpc,
+    min_total = 50,
+    exclude_mito = TRUE,
+    group = "celltype",
+    smooth_k = 20
 )
-top_genes <- order(MatrixGenerics::rowSums(counts(spe_hpc)), decreasing = TRUE)[1:25]
+gene_order <- order(MatrixGenerics::rowSums(counts(spe_hpc)), decreasing = TRUE)
+top_genes <- head(gene_order, 25)
 spe_hpc <- spe_hpc[top_genes, ]
 
 table(spe_hpc$celltype)
@@ -297,10 +398,14 @@ We fit TweedSpot twice: once ignoring cell types, and once within each cell
 type.
 
 ```{r cell-type-fit}
-overall <- tweedspot(spe_hpc, smooth_k = 20, seed = 1, BPPARAM = bp,
-                     verbose = FALSE)
-by_type <- tweedspot(spe_hpc, group = "celltype", smooth_k = 20, seed = 1,
-                     BPPARAM = bp, verbose = FALSE)
+overall <- tweedspot(spe_hpc,
+    smooth_k = 20, seed = 1, BPPARAM = bp,
+    verbose = FALSE
+)
+by_type <- tweedspot(spe_hpc,
+    group = "celltype", smooth_k = 20, seed = 1,
+    BPPARAM = bp, verbose = FALSE
+)
 ```
 
 Ignoring cell types, many genes look spatially variable. Within cell types,
@@ -361,22 +466,44 @@ is created if needed. The default size, 7.2 inches wide, is a two-column journal
 width.
 
 ```{r save-plots, eval=FALSE}
-plot_feature(spe_res, top_feature, output_dir = "figures", formats = c("pdf", "png"))
+plot_feature(spe_res, top_feature,
+    output_dir = "figures", formats = c("pdf", "png")
+)
 plot_top_features(spe_res, n_top = 9, output_dir = "figures")
 ```
 
 # Notes
 
 - Covariates are specified from `colData(input)` using a one-sided formula such
-  as `~ batch + age + sex`.
+    as `~ batch + age + sex`.
 - If `colData(input)$sizeFactor` is present, TweedSpot uses it as the library
-  size adjustment. Otherwise, `size_factor_method = "scran"` estimates size
-  factors with `scran::computeSumFactors()`. Users can set
-  `size_factor_method = "library_size"` for total-count scaling.
+    size adjustment. Otherwise, `size_factor_method = "scran"` estimates size
+    factors with `scran::computeSumFactors()`. Users can set
+    `size_factor_method = "library_size"` for total-count scaling.
 - `filter_features()` can optionally report how many features and locations
-  were retained and how many were removed by each criterion.
+    were retained and how many were removed by each criterion.
 - `tweedspot()` can print lightweight progress messages through
-  `verbose = TRUE`.
+    `verbose = TRUE`.
+
+# References
+
+- Moran PAP (1950). Notes on continuous stochastic phenomena. *Biometrika*,
+    37(1/2), 17-23. doi:10.2307/2332142
+- Svensson V, Teichmann SA, Stegle O (2018). SpatialDE: identification of
+    spatially variable genes. *Nature Methods*, 15, 343-346.
+    doi:10.1038/nmeth.4636
+- Weber LM, Saha A, Datta A, Hansen KD, Hicks SC (2023). nnSVG for the
+    scalable identification of spatially variable genes using nearest-neighbor
+    Gaussian processes. *Nature Communications*, 14, 4059.
+    doi:10.1038/s41467-023-39748-z
+- Yuan X, Ma Y, Gao R, et al. (2024). HEARTSVG: a fast and accurate method for
+    identifying spatially variable genes in large-scale spatial
+    transcriptomics. *Nature Communications*, 15, 5700.
+    doi:10.1038/s41467-024-49846-1
+- Zhu J, Sun S, Zhou X (2021). SPARK-X: non-parametric modeling enables
+    scalable and robust detection of spatial expression patterns for large
+    spatial transcriptomic studies. *Genome Biology*, 22, 184.
+    doi:10.1186/s13059-021-02404-0
 
 # Session information
 

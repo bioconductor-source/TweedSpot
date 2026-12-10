@@ -1,6 +1,6 @@
 Package: TweedSpot
 Title: Self-Adaptive Spatial Tweedie Models for Spatially Variable Gene Detection
-Version: 0.99.3
+Version: 0.99.4
 Authors@R: c(
     person("Nalin", "Arora", role = c("aut", "cre"),
            email = "naa4050@med.cornell.edu",
@@ -49,15 +49,15 @@ biocViews:
     Software,
     Transcriptomics,
     GeneExpression,
-    RiboSeq,
     Spatial,
     Regression,
     StatisticalMethod,
     DifferentialExpression,
     QualityControl
-URL: https://github.com/mallick-lab/TweedSpot
-BugReports: https://github.com/mallick-lab/TweedSpot/issues
+BiocType: Software
+URL: https://github.com/himelmallick/TweedSpot
+BugReports: https://github.com/himelmallick/TweedSpot/issues
 VignetteBuilder: knitr
 Roxygen: list(markdown = TRUE)
 Config/testthat/edition: 3
-Config/roxygen2/version: 8.1.0
+Config/roxygen2/version: 8.1.1
